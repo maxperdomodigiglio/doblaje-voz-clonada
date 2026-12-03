@@ -19,6 +19,7 @@ import gradio as gr
 
 from canto import motor_instalado
 from comun import APP_DIR, EXT_AUDIO, EXT_MEDIOS, IDIOMAS, archivo_traduccion, slug_de
+from regulador import Supervisor
 
 AJUSTES_UI = APP_DIR / "ui_ajustes.json"
 BANDERAS = {"en": "🇬🇧", "de": "🇩🇪", "ru": "🇷🇺", "es": "🇪🇸"}
@@ -46,6 +47,7 @@ IDIOMAS_TEXTO = {"Detectar solo": "auto", "Español": "es", "Inglés": "en", "Al
 
 _proc = None
 _ocupado = threading.Lock()
+_candado = threading.Lock()  # pausas del regulador y del botón Pausar, de a una
 RUN = {"activo": False, "pausado": False, "detener": False, "pasos": [], "inicio": 0.0, "pausa_acum": 0.0,
        "pausa_desde": None, "prog": {}, "estado": "", "paso": None, "carpeta": "", "cod": "en", "msg": ""}
 
@@ -195,6 +197,10 @@ def panel(carpeta, idioma):
                     "error": ("err", "Con errores")}.get(RUN["estado"], ("run", ""))
         hecho_n = sum(1 for a in avs if a >= 99.9)
         msg = f'<div class="msg">{html.escape(RUN["msg"])}</div>' if RUN["msg"] else ""
+        reg = REGULADOR.texto() if RUN["estado"] == "corriendo" else ""
+        if reg:
+            msg += f'<div class="msg regulador" title="Regulador de intensidad: frena un poco si la placa o el procesador se acercan al límite, para que la PC no se apague">🌡 {html.escape(reg)}</div>'
+
         partes.append(
             f'<div class="resumen {cls}"><div class="fila"><span class="estado">{etq}</span>'
             f'<span class="total">{total:.0f}%</span>'
@@ -293,27 +299,41 @@ def pausar_continuar():
         gr.Info("No hay nada corriendo para pausar.")
         return gr.update(value="⏸ Pausar")
     if not RUN["pausado"]:
-        _suspender(p.pid, True)
-        RUN.update(pausado=True, pausa_desde=time.time(), estado="pausa")
+        with _candado:
+            _suspender(p.pid, True)
+            RUN.update(pausado=True)
+        RUN.update(pausa_desde=time.time(), estado="pausa")
         gr.Info("En pausa: la placa de video y el procesador quedan libres. La memoria sigue reservada; "
                 "si necesitás liberarla toda, usá Detener (después 'Hacer todo' sigue donde quedó).")
         return gr.update(value="▶ Continuar", variant="primary")
-    _suspender(p.pid, False)
+    with _candado:
+        _suspender(p.pid, False)
+        RUN.update(pausado=False)
     RUN["pausa_acum"] += time.time() - (RUN["pausa_desde"] or time.time())
     RUN.update(pausado=False, pausa_desde=None, estado="corriendo")
     return gr.update(value="⏸ Pausar", variant="secondary")
+
+
+def _pid_trabajo():
+    p = _proc
+    return p.pid if (p is not None and p.poll() is None) else None
+
+
+# Regulador de intensidad: si la placa o el procesador se acercan al límite, pausa el paso en curso por instantes
+# (para que la PC no se apague de golpe) y mientras trabaja no deja que Windows la suspenda.
+REGULADOR = Supervisor(_pid_trabajo, lambda: RUN["pausado"], _suspender, _candado)
 
 
 def detener():
     RUN["detener"] = True
     p = _proc
     if p and p.poll() is None:
-        if RUN["pausado"]:
-            _suspender(p.pid, False)
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-        else:
-            p.terminate()
+        with _candado:  # que el regulador no lo pause justo ahora
+            _suspender(p.pid, False)  # por si estaba en pausa (tuya o del regulador)
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+            else:
+                p.terminate()
     return gr.update(value="⏸ Pausar", variant="secondary")
 
 
@@ -655,6 +675,7 @@ footer {display: none !important;}
 .resumen .tiempo {margin-left: auto; font-size: 13.5px; color: var(--c-suave); white-space: nowrap;
                   font-variant-numeric: tabular-nums;}
 .resumen .msg {margin-top: 10px; font-size: 14px; line-height: 1.5; color: var(--c-suave);}
+.resumen .msg.regulador {margin-top: 4px; font-size: 12.5px; font-variant-numeric: tabular-nums;}
 .barra {height: 8px; border-radius: 999px; background: var(--c-pista); overflow: hidden; margin-top: 10px;}
 .barra.grande {height: 12px;}
 .relleno {height: 100%; border-radius: 999px; background: var(--c-pino); transition: width .8s ease;}
@@ -899,5 +920,6 @@ def armar():
 
 
 if __name__ == "__main__":
+    REGULADOR.start()
     armar().queue(default_concurrency_limit=2).launch(server_name="127.0.0.1", inbrowser=False, theme=crear_tema(),
                                                       css=CSS)

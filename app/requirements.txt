@@ -7,3 +7,5 @@ librosa
 imageio-ffmpeg
 num2words
 pyworld
+# regulador de intensidad: temperatura y uso de la placa NVIDIA (si falta, usa nvidia-smi)
+nvidia-ml-py
