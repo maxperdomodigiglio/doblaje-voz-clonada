@@ -8,7 +8,7 @@ module.exports = {
         path: "app",
         env: { PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
         message: [
-          "uv pip install num2words pyworld sounddevice soxr",
+          "python dependencias.py",
           "python ui.py"
         ],
         on: [{

@@ -16,9 +16,13 @@ Todo corre en tu compu: **no necesita API key ni cuentas**. La interfaz está en
 **Desde GitHub (recomendado):** en Pinokio elegí descargar desde un link (*Download from URL*), pegá el link
 de este repositorio y después tocá **Instalar** en la app. Tarda un rato.
 
-**Desde un zip:** descomprimí la carpeta `doblaje-voz-clonada` dentro de la carpeta `api` de Pinokio
-(normalmente `C:\pinokio\api\doblaje-voz-clonada`), abrí Pinokio (o refrescá la página), entrá a la app
-**Traductor de videos** y tocá **Instalar**.
+**Desde un zip:** descomprimí el zip dentro de la carpeta `api` de Pinokio (normalmente `C:\pinokio\api\`).
+El nombre de la carpeta no importa (`doblaje-voz-clonada`, `doblaje-voz-clonada-main`…): lo único que cuenta es
+que `pinokio.js` quede directamente adentro de ella, no en una subcarpeta. Abrí Pinokio (o refrescá la página),
+entrá a la app **Traductor de videos** y tocá **Instalar**.
+
+Al **Iniciar** solo se instala algo si falta un paquete nuevo (pasa después de actualizar); si no falta nada,
+arranca sin tocar internet. Si falta uno y no hay conexión, la interfaz abre igual y avisa.
 
 ## Uso
 La interfaz tiene tres pestañas: **Doblar videos**, **Texto a voz** y **En vivo**. Arriba a la derecha se ve la
@@ -133,6 +137,13 @@ original y solo cambia quién canta:
 - Las partes cantadas van a velocidad normal (el video no se acelera ahí) y la música no se baja.
 - Si una canción ya está en el idioma del doblaje y la voz es la del video, queda la original.
 - El inglés es el que mejor canta; alemán, ruso y castellano salen con pronunciación aproximada (experimental).
+- Límites conocidos del canto:
+  - Las sílabas se cuentan con una regla simple (grupos de vocales; en ruso, cada vocal). Con diptongos, hiatos
+    o palabras extranjeras puede errar por una sílaba y la línea queda apenas apretada o estirada.
+  - El reconocedor de timbre del conversor (CAMPPlus) se entrenó sobre todo con voces en chino: con voces
+    graves o muy distintas puede parecerse menos que en lo hablado.
+  - Los pesos viejos del conversor traen objetos de Python: se abren en modo completo solo si el archivo es el
+    mismo que se bajó la primera vez (se guarda su huella sha256 al lado); si cambió, se frena y avisa.
 - Si algún trozo no se puede cantar, queda la voz original en ese trozo.
 - En cada video aparece 🎵 con la cantidad de partes cantadas que encontró.
 

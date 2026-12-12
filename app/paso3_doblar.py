@@ -25,7 +25,6 @@ SR = 44100
 FORZAR = "--forzar" in sys.argv
 SIMULAR = "--simular" in sys.argv  # pruebas sin GPU: reemplaza la voz por un tono
 SOLO = [a for a in sys.argv[1:] if not a.startswith("--")]
-SUFIJO, ISO3 = "EN", "eng"  # se pisan con la config (sufijo_salida / idioma_iso3)
 # 2: la voz no cambia a mitad del doblaje. Sin el respaldo "x-vector" (sonaba a voz generica), cada frase se compara
 # con la muestra (si no se parece se rehace) y las frases largas se dicen en partes (la voz no se va desdibujando).
 VERSION_VOZ = 2
@@ -48,14 +47,24 @@ def _nombre_idioma(cod):
     return ORIGENES.get(cod, (cod,))[0]
 
 
-def exportar_audio(mezcla, destino_mp3, titulo=""):
+def sufijo(cfg):
+    """Lo que va entre corchetes en el nombre de lo que sale ("EN", "DE"...). Siempre de la config, sin globales."""
+    return cfg.get("sufijo_salida", "EN")
+
+
+def iso3_destino(cfg):
+    """Codigo ISO 639-2 del idioma del doblaje, para la etiqueta de la pista de audio."""
+    return cfg.get("idioma_iso3", "eng")
+
+
+def exportar_audio(mezcla, destino_mp3, titulo="", iso3="eng"):
     """Audio final: mp3 192k (o m4a si este ffmpeg no trae mp3). Devuelve la ruta que quedo."""
     meta = ["-metadata", f"title={titulo}"] if titulo else []
     for dest, codec in ((destino_mp3, ["-c:a", "libmp3lame", "-b:a", "192k"]),
                         (destino_mp3.with_suffix(".m4a"), ["-c:a", "aac", "-b:a", "192k"])):
         tmp = dest.with_name(dest.stem + ".tmp" + dest.suffix)
         try:
-            ffmpeg("-i", mezcla, "-map", "0:a:0", *codec, *meta, "-metadata:s:a:0", f"language={ISO3}", tmp)
+            ffmpeg("-i", mezcla, "-map", "0:a:0", *codec, *meta, "-metadata:s:a:0", f"language={iso3}", tmp)
             tmp.replace(dest)
             return dest
         except RuntimeError:
@@ -1390,7 +1399,7 @@ def leer_srt(path):
     return cues
 
 
-def video_ajustado(video, segs, mezcla, srt, destino, fps, sub_cod="es"):
+def video_ajustado(video, segs, mezcla, srt, destino, fps, sub_cod="es", iso3="eng"):
     partes, etiquetas = [f"[0:v]split={len(segs)}" + "".join(f"[s{k}]" for k in range(len(segs)))], []
     for k, sg in enumerate(segs):
         partes.append(f"[s{k}]trim=start={sg['a']:.4f}:end={sg['b']:.4f},setpts=(PTS-STARTPTS)/{sg['f']:.6f}[v{k}]")
@@ -1403,7 +1412,7 @@ def video_ajustado(video, segs, mezcla, srt, destino, fps, sub_cod="es"):
             correr([ffmpeg_video_exe(), "-hide_banner", "-nostdin", "-y", "-i", video, "-i", mezcla, "-i", srt,
                     "-filter_complex", fc, "-map", "[vout]", "-map", "1:a:0", "-map", "2:0", *codec,
                     "-c:a", "aac", "-b:a", "192k", "-c:s", "mov_text",
-                    "-metadata:s:a:0", f"language={ISO3}", "-metadata:s:s:0", f"language={_iso3(sub_cod)}",
+                    "-metadata:s:a:0", f"language={iso3}", "-metadata:s:s:0", f"language={_iso3(sub_cod)}",
                     "-metadata:s:s:0", f"title={_nombre_idioma(sub_cod)}", "-disposition:s:0", "default",
                     "-movflags", "+faststart", tmp])
             tmp.replace(destino)
@@ -1526,15 +1535,16 @@ def doblar_ajustando_video(d, w, cfg, es, bloques, clips, informe, video, out_mp
     usar_trad, sub_cod = idioma_subs(src, cfg.get("idioma_codigo", "en"))
     srt_sub = srt_en if usar_trad else srt_es_aj
     (sal / f"{stem} [{src.upper()}].srt").write_bytes(srt_es_aj.read_bytes())  # lo que se dice en el original
-    (sal / f"{stem} [{SUFIJO}].srt").write_bytes(srt_en.read_bytes())          # lo que dice el doblaje
+    (sal / f"{stem} [{sufijo(cfg)}].srt").write_bytes(srt_en.read_bytes())          # lo que dice el doblaje
     if audio:
         log("  Armando el audio final...")
         progreso(d.name, 3, 90, "armando el audio")
-        out_mp4 = exportar_audio(w / "mezcla.wav", out_mp4, titulo=f"{stem} [{SUFIJO}]")
+        out_mp4 = exportar_audio(w / "mezcla.wav", out_mp4, titulo=f"{stem} [{sufijo(cfg)}]",
+                                 iso3=iso3_destino(cfg))
     else:
         log("  Armando video final (re-codificando la imagen)...")
         progreso(d.name, 3, 88, "armando el video")
-        video_ajustado(video, segs, w / "mezcla.wav", srt_sub, out_mp4, fps, sub_cod)
+        video_ajustado(video, segs, w / "mezcla.wav", srt_sub, out_mp4, fps, sub_cod, iso3_destino(cfg))
         if cfg.get("quemar_subtitulos"):
             try:
                 progreso(d.name, 3, 95, "grabando los subtítulos en la imagen")
@@ -1604,12 +1614,12 @@ def doblar(d, cfg, motor):
     srt_es = d / "es.srt" if (d / "es.srt").exists() else d / "es_auto.srt"
     usar_trad, sub_cod = idioma_subs(src, cod)
     if audio:
-        out_mp4 = sal / f"{stem} [{SUFIJO}].mp3"
+        out_mp4 = sal / f"{stem} [{sufijo(cfg)}].mp3"
         if not out_mp4.exists() and out_mp4.with_suffix(".m4a").exists():
             out_mp4 = out_mp4.with_suffix(".m4a")
     else:
-        out_mp4 = sal / f"{stem} [{SUFIJO}].mp4"
-    quemado = sal / f"{stem} [{SUFIJO}] subs {sub_cod.upper()}.mp4"
+        out_mp4 = sal / f"{stem} [{sufijo(cfg)}].mp4"
+    quemado = sal / f"{stem} [{sufijo(cfg)}] subs {sub_cod.upper()}.mp4"
     fuentes = [trad, srt_es, ref_wav]
     tramos_canto, p_canto = cargar_cantos(d, cfg) if (cfg.get("ajustar_video") or audio) else ([], None)
     if p_canto and tramos_canto:  # sin canciones no hace falta volver a doblar
@@ -1738,12 +1748,12 @@ def doblar(d, cfg, motor):
     ffmpeg("-i", video, "-i", w / "mezcla.wav", "-i", srt_sub,
            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:0",
            "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-c:s", "mov_text",
-           "-metadata:s:a:0", f"language={ISO3}", "-metadata:s:s:0", f"language={_iso3(sub_cod)}",
+           "-metadata:s:a:0", f"language={iso3_destino(cfg)}", "-metadata:s:s:0", f"language={_iso3(sub_cod)}",
            "-metadata:s:s:0", f"title={_nombre_idioma(sub_cod)}", "-disposition:s:0", "default",
            "-movflags", "+faststart", tmp)
     tmp.replace(out_mp4)
     (sal / f"{stem} [{src.upper()}].srt").write_bytes(srt_es.read_bytes())
-    (sal / f"{stem} [{SUFIJO}].srt").write_bytes(srt_en.read_bytes())
+    (sal / f"{stem} [{sufijo(cfg)}].srt").write_bytes(srt_en.read_bytes())
 
     if cfg.get("quemar_subtitulos"):
         try:
@@ -1767,8 +1777,6 @@ def doblar(d, cfg, motor):
 
 
 def main(cfg):
-    global SUFIJO, ISO3
-    SUFIJO, ISO3 = cfg.get("sufijo_salida", "EN"), cfg.get("idioma_iso3", "eng")
     proc = carpeta_proceso(cfg)
     caps = sorted(p for p in proc.iterdir() if p.is_dir() and (p / "es.json").exists())
     if SOLO:

@@ -19,7 +19,9 @@ import json
 import os
 import sys
 import time
+import re
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
@@ -83,7 +85,9 @@ def a_tokens(fonos, vocab, cod):
 
 class Tokenizador:
     """Reemplaza al tokenizador chino/ingles del modelo para cantar en mas idiomas (fonemas IPA de espeak).
-    'cola' dice en que idioma esta cada linea que va a pedir el modelo (primero la referencia, despues la letra)."""
+    El modelo pide primero la letra de la referencia y despues la letra nueva: 'secuencia_idiomas' dice en que
+    idioma esta cada una. Si el modelo pidiera otra linea de mas, el idioma se deduce del texto en vez de
+    inventarlo, y al terminar se avisa si sobro o falto algun pedido."""
 
     def __init__(self, original):
         from src.YingMusicSinger.utils.f5_tts.g2p.g2p.text_tokenizers import TextTokenizer
@@ -96,6 +100,8 @@ class Tokenizador:
         self.TextTokenizer = TextTokenizer
         self.espeak = {}
         self.cola = []
+        self.ultimo = "es"
+        self.pedidos = 0
 
     def fonemas(self, texto, cod):
         cod = cod if cod in ESPEAK else "es"
@@ -108,8 +114,32 @@ class Tokenizador:
         fonos = a_tokens(ph.split("|"), self.vocab, cod)
         return fonos, [self.vocab[p] for p in fonos]
 
+    @contextmanager
+    def secuencia_idiomas(self, idiomas):
+        """Fija el idioma de cada pedido de esta llamada al modelo y la deja limpia al salir, aunque falle."""
+        self.cola, self.pedidos = list(idiomas), 0
+        try:
+            yield self
+        finally:
+            sobran, self.cola = self.cola, []
+            if sobran:
+                print(f"[canto] aviso: el modelo pidio {self.pedidos} textos y se esperaban "
+                      f"{self.pedidos + len(sobran)} (idiomas sin usar: {sobran})", flush=True)
+
+    def _inferir_idioma(self, texto):
+        if re.search(r"[а-яё]", texto.lower()):
+            return "ru"
+        return self.ultimo
+
     def encode(self, texto):
-        cod = self.cola.pop(0) if self.cola else "en"
+        self.pedidos += 1
+        if self.cola:
+            cod = self.cola.pop(0)
+        else:
+            cod = self._inferir_idioma(texto)
+            print(f"[canto] aviso: pedido de texto fuera de lo esperado; uso '{cod}' para: {texto[:40]!r}",
+                  flush=True)
+        self.ultimo = cod
         _, tok = self.fonemas(texto, cod)
         return [t + 1 for t in tok]
 
@@ -169,14 +199,14 @@ def main():
             progreso(trabajo, (k + (j + 0.05) / n_cand) / max(1, len(items)),
                      f"cantando: trozo {k + 1} de {len(items)}" + (f" (versión {j + 1} de {n_cand})" if n_cand > 1 else ""))
             try:
-                tok.cola = [it.get("ref_idioma", "es"), it.get("idioma", "en")]
-                audio, sr = modelo(
-                    ref_audio_path=it["ref"], melody_audio_path=it["melodia"],
-                    ref_text=it.get("ref_texto", "").strip() or ".", target_text=it["texto"].strip(),
-                    lrc_align_mode="sentence_level", sil_len_to_end=0.5, t_shift=0.5,
-                    nfe_step=int(trabajo.get("nfe", 32)), cfg_strength=float(trabajo.get("cfg", 3.0)),
-                    seed=int(it.get("semilla", 666)) + 7919 * j,
-                )
+                with tok.secuencia_idiomas([it.get("ref_idioma", "es"), it.get("idioma", "en")]):
+                    audio, sr = modelo(
+                        ref_audio_path=it["ref"], melody_audio_path=it["melodia"],
+                        ref_text=it.get("ref_texto", "").strip() or ".", target_text=it["texto"].strip(),
+                        lrc_align_mode="sentence_level", sil_len_to_end=0.5, t_shift=0.5,
+                        nfe_step=int(trabajo.get("nfe", 32)), cfg_strength=float(trabajo.get("cfg", 3.0)),
+                        seed=int(it.get("semilla", 666)) + 7919 * j,
+                    )
                 dest = sal if n_cand == 1 else sal.with_name(f"{sal.stem}_c{j}{sal.suffix}")
                 torchaudio.save(str(dest), audio.to("cpu"), sample_rate=sr)
                 r["candidatos"].append(str(dest))
