@@ -11,6 +11,7 @@ Resultado en <carpeta>/salida/
 """
 import hashlib
 import random
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +26,10 @@ FORZAR = "--forzar" in sys.argv
 SIMULAR = "--simular" in sys.argv  # pruebas sin GPU: reemplaza la voz por un tono
 SOLO = [a for a in sys.argv[1:] if not a.startswith("--")]
 SUFIJO, ISO3 = "EN", "eng"  # se pisan con la config (sufijo_salida / idioma_iso3)
+# 2: la voz no cambia a mitad del doblaje. Sin el respaldo "x-vector" (sonaba a voz generica), cada frase se compara
+# con la muestra (si no se parece se rehace) y las frases largas se dicen en partes (la voz no se va desdibujando).
+VERSION_VOZ = 2
+MAX_SEG_TTS = 11.0  # una toma de voz no pasa de ~11 s: mas larga, el clon pierde parecido hacia el final
 
 
 def idioma_subs(src, cod):
@@ -82,6 +87,7 @@ class Motor:
         self.cfg = cfg
         self.tts = None
         self.asr = None
+        self._voz = {}  # ref.wav -> (huella de la muestra, umbral de parecido, objetivo)
 
     def _dev(self):
         import torch
@@ -121,7 +127,8 @@ class Motor:
             y = y.mean(1)
         return self.tts.create_voice_clone_prompt(ref_audio=(y, sr), ref_text=None, x_vector_only_mode=True)
 
-    def generar(self, texto, prompt, seed):
+    def generar(self, texto, prompt, seed, idioma=None):
+        """idioma: nombre en ingles para Qwen3-TTS ("English", "Spanish"...); por defecto el del doblaje."""
         set_seed(seed)
         est = estimar_duracion(texto)
         if SIMULAR:
@@ -130,12 +137,12 @@ class Motor:
             y = 0.2 * np.sin(2 * np.pi * 140 * t) * (0.5 + 0.5 * np.sin(2 * np.pi * 3 * t))
             return y.astype(np.float32), 24000
         wavs, sr = self.tts.generate_voice_clone(
-            text=texto, language=self.cfg.get("idioma_destino", "English"), voice_clone_prompt=prompt,
+            text=texto, language=idioma or self.cfg.get("idioma_destino", "English"), voice_clone_prompt=prompt,
             max_new_tokens=int(min(2048, 12.5 * (est * 2.5 + 6))))
         return np.asarray(wavs[0], dtype=np.float32), sr
 
-    def escuchar(self, y, sr):
-        """Transcribe el clip generado para controlar que diga el texto correcto."""
+    def escuchar(self, y, sr, idioma=None):
+        """Transcribe el clip generado para controlar que diga el texto correcto (idioma: codigo, p.ej. "en")."""
         if SIMULAR or not self.cfg.get("control_whisper", True):
             return None
         import librosa
@@ -146,9 +153,71 @@ class Motor:
             log(f"  Cargando Whisper de control ({nombre})...")
             self.asr = whisper.load_model(nombre, device=self._dev(), download_root=str(APP_DIR / "modelos" / "whisper"))
         y16 = librosa.resample(y, orig_sr=sr, target_sr=16000).astype(np.float32)
-        r = self.asr.transcribe(y16, language=self.cfg.get("idioma_codigo", "en"), fp16=torch.cuda.is_available(),
-                                condition_on_previous_text=False, verbose=None)
+        r = self.asr.transcribe(y16, language=idioma or self.cfg.get("idioma_codigo", "en"),
+                                fp16=torch.cuda.is_available(), condition_on_previous_text=False, verbose=None)
         return r["text"].strip()
+
+    # ------------------------------------------------ parecido de la voz
+    def huella(self, y, sr):
+        """Huella de la voz de un audio, con el mismo codificador que usa Qwen3-TTS para clonar (None si no se puede)."""
+        if SIMULAR or self.tts is None or y is None or len(y) < sr * 0.6:
+            return None
+        try:
+            import librosa
+            import torch
+            m = self.tts.model
+            sr_e = int(getattr(m, "speaker_encoder_sample_rate", 24000) or 24000)
+            y = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+            if sr != sr_e:
+                y = np.ascontiguousarray(librosa.resample(y, orig_sr=sr, target_sr=sr_e).astype(np.float32))
+            with torch.no_grad():
+                e = m.extract_speaker_embedding(audio=y, sr=sr_e)
+            return e.detach().float().flatten().cpu()
+        except Exception:
+            return None
+
+    @staticmethod
+    def parecido(a, b):
+        """Coseno entre dos huellas: 1 = la misma voz. None si falta alguna."""
+        if a is None or b is None:
+            return None
+        import torch
+        return float(torch.nn.functional.cosine_similarity(a[None], b[None]).item())
+
+    def voz_ref(self, ref_wav):
+        """(huella de la muestra, umbral, objetivo). El umbral se calibra con la propia muestra: se compara su primera
+        mitad con la segunda (lo que se parece la misma persona a si misma) y se pide un 70 % de eso."""
+        clave = str(ref_wav)
+        if clave in self._voz:
+            return self._voz[clave]
+        h = umbral = obj = None
+        if not SIMULAR and self.tts is not None:
+            try:
+                import soundfile as sf
+                y, sr = sf.read(str(ref_wav), dtype="float32")
+                if y.ndim > 1:
+                    y = y.mean(1)
+                h = self.huella(y, sr)
+                base = None
+                if len(y) >= 5 * sr:
+                    mitad = len(y) // 2
+                    base = self.parecido(self.huella(y[:mitad], sr), self.huella(y[mitad:], sr))
+                fijo = self.cfg.get("voz_parecido_min")
+                if fijo is not None:
+                    umbral = float(fijo)
+                elif base is not None:
+                    umbral = max(0.30, 0.70 * base)
+                else:
+                    umbral = 0.45
+                obj = max(umbral + 0.05, 0.85 * base) if base is not None else umbral + 0.15
+                if h is not None:
+                    log(f"  Voz de la muestra: parecido mínimo {umbral:.2f}"
+                        + (f" (la muestra contra sí misma: {base:.2f})" if base is not None else ""))
+            except Exception:
+                log_error("medir la voz de la muestra (sigo sin el control de parecido)")
+                h = umbral = obj = None
+        self._voz[clave] = (h, umbral, obj)
+        return self._voz[clave]
 
 
 # ---------------------------------------------------------------- audio helpers
@@ -346,7 +415,125 @@ def palabra_extra_inicial(texto, oido, ref_txt):
     return (rf and oi[0] == rf[-1]) or (len(oi) > 1 and oi[1] == tx[0])
 
 
-def generar_bloques(motor, w, bloques, cfg, ref_wav, ref_txt, avance=None):
+def wer_flexible(texto, oido, cod="en"):
+    """WER que no castiga "27" contra "twenty-seven": prueba tambien con los numeros de lo oido en palabras."""
+    if oido is None:
+        return 0.0
+    e = wer(texto, oido)
+    if e == 0 or not re.search(r"\d", oido):
+        return e
+    try:
+        from num2words import num2words
+
+        def num(m):
+            try:
+                return num2words(int(m.group(0)), lang=cod)
+            except Exception:
+                return m.group(0)
+        return min(e, wer(texto, re.sub(r"\d+", num, oido)))
+    except Exception:
+        return e
+
+
+def trozos_tts(texto, max_seg=MAX_SEG_TTS):
+    """Parte un texto largo en tomas de hasta max_seg (por oraciones; si una oracion sola es larga, por comas; si
+    no hay comas, por palabras). Asi cada toma sale con la voz entera, sin desdibujarse hacia el final."""
+    texto = " ".join((texto or "").split())
+    if estimar_duracion(texto) <= max_seg:
+        return [texto]
+    max_pal = max(6, int((max_seg - 0.3) * 2.6))
+    piezas = []
+    for o in re.split(r"(?<=[.!?…;:])\s+", texto):
+        if len(o.split()) <= max_pal:
+            piezas.append(o)
+            continue
+        actual = ""
+        for parte in re.split(r"(?<=,)\s+", o):
+            if actual and len((actual + " " + parte).split()) > max_pal:
+                piezas.append(actual)
+                actual = parte
+            else:
+                actual = (actual + " " + parte).strip()
+        while len(actual.split()) > max_pal:
+            w_ = actual.split()
+            piezas.append(" ".join(w_[:max_pal]))
+            actual = " ".join(w_[max_pal:])
+        if actual:
+            piezas.append(actual)
+    # juntar las cortas mientras entren en una toma
+    out = []
+    for pz in piezas:
+        if out and len((out[-1] + " " + pz).split()) <= max_pal:
+            out[-1] = out[-1] + " " + pz
+        else:
+            out.append(pz)
+    return [x for x in out if x.strip()] or [texto]
+
+
+def _hash_bloque(texto, ref_hash, cfg):
+    return hashlib.md5((texto + ref_hash + cfg.get("modo_clon", "icl") + str(SIMULAR)).encode()).hexdigest()[:12]
+
+
+def _mejor_toma(motor, texto, texto_sub, cfg, prompts, ref_txt, ref_h, umbral, obj, semilla, etiqueta, idioma=None):
+    """Genera una toma de voz, la escucha y la compara con la muestra; reintenta hasta que salga bien.
+    Devuelve el mejor candidato: {y, sr, seed, dur, wer, oido, score, intento, fuga, xvector, parecido}."""
+    cod = idioma or cfg.get("idioma_codigo", "en")
+    nombre_tts = ORIGENES.get(cod, (cfg.get("idioma_destino", "English"),))[0] if idioma else None
+    respaldo = bool(cfg.get("respaldo_xvector", False))
+    intentos_max = int(cfg.get("intentos_max", 3))
+    extra_voz = int(cfg.get("intentos_voz", 2))
+    wer_max = float(cfg.get("wer_max", 0.2))
+    est = estimar_duracion(texto)
+    mejor, fugas = None, 0
+    total = intentos_max + 1 + extra_voz
+    for intento in range(total):
+        usar_xv = respaldo and (fugas >= 2 or intento == intentos_max)
+        if usar_xv and prompts.get("xv") is None and not SIMULAR:
+            prompts["xv"] = motor.prompt_xvector(prompts["ref_wav"])
+        seed = semilla + intento
+        y, sr = motor.generar(texto, prompts["xv"] if usar_xv else prompts["icl"], seed, idioma=nombre_tts)
+        y = recortar_silencios(y, sr)
+        dur = len(y) / sr
+        oido = motor.escuchar(y, sr, idioma=cod)
+        err = min(wer_flexible(texto, oido, cod), wer_flexible(texto_sub, oido, cod)) if oido is not None else 0.0
+        fuga = (palabra_extra_inicial(texto, oido, ref_txt) and palabra_extra_inicial(texto_sub, oido, ref_txt))
+        fugas += int(fuga)
+        malo_dur = dur < est * 0.45 or dur > est * 2.2 + 1.0
+        par = motor.parecido(motor.huella(y, sr), ref_h)
+        voz_mala = par is not None and umbral is not None and par < umbral
+        pen_voz = 0.0 if (par is None or obj is None) else max(0.0, obj - par) * 8.0
+        score = (err * 3 + (2.0 if malo_dur else 0.0) + (3.0 if fuga else 0.0) + (0.3 if usar_xv else 0.0)
+                 + pen_voz + (2.0 if voz_mala else 0.0))
+        cand = {"y": y, "sr": sr, "seed": seed, "dur": round(dur, 2), "wer": round(err, 3), "oido": oido,
+                "score": score, "intento": intento + 1, "fuga": fuga, "xvector": usar_xv,
+                "parecido": None if par is None else round(par, 3)}
+        if mejor is None or score < mejor["score"]:
+            mejor = cand
+        texto_ok = err <= wer_max and not malo_dur and not fuga
+        if texto_ok and not voz_mala:
+            break
+        if intento >= intentos_max:
+            # los intentos de mas son solo para la voz: si lo mejor ya suena a la muestra, alcanza
+            if mejor["parecido"] is None or umbral is None or mejor["parecido"] >= umbral:
+                break
+        elif intento == intentos_max - 1 and not fugas and mejor["score"] < 2 and not voz_mala:
+            break  # sin fugas: no hace falta el intento extra
+        if voz_mala and texto_ok:
+            motivo = f"la voz no se parece a la muestra ({par:.2f} < {umbral:.2f})"
+        elif fuga:
+            motivo = "palabra extra al inicio"
+        else:
+            motivo = f"wer {err:.2f}, {dur:.1f}s" + (f", parecido {par:.2f}" if par is not None else "")
+        log(f"    {etiqueta}: intento {intento + 1} flojo ({motivo}) -> reintento")
+    if mejor["parecido"] is not None and umbral is not None and mejor["parecido"] < umbral:
+        log(f"    {etiqueta}: OJO, la voz quedo poco parecida a la muestra ({mejor['parecido']:.2f}); escuchala")
+    return mejor
+
+
+def generar_bloques(motor, w, bloques, cfg, ref_wav, ref_txt, avance=None, idioma=None):
+    """Voz clonada de cada bloque, con la MISMA voz en todos: un solo pedido de clonado (la muestra entera, modo ICL)
+    para todo el doblaje, cada toma comparada con la muestra, y los bloques largos dichos en tomas cortas.
+    idioma: codigo del idioma en que se habla (por defecto el del doblaje)."""
     import librosa
     import soundfile as sf
 
@@ -354,61 +541,130 @@ def generar_bloques(motor, w, bloques, cfg, ref_wav, ref_txt, avance=None):
     tts_dir.mkdir(exist_ok=True)
     ref_hash = hashlib.md5(ref_wav.read_bytes() + ref_txt.encode()).hexdigest()[:10]
     clips, informe = [], []
-    prompt = None
-    prompt_xv = None
-    intentos_max = int(cfg.get("intentos_max", 3))
+    prompts = {"icl": None, "xv": None, "ref_wav": ref_wav}
+    voz = {"h": None, "umbral": None, "obj": None, "lista": False}
+    rehechos = 0
+
+    def preparar_voz():
+        if voz["lista"] or SIMULAR:
+            return
+        motor.cargar_tts()
+        if prompts["icl"] is None:
+            prompts["icl"] = motor.prompt(ref_wav, ref_txt)
+        voz["h"], voz["umbral"], voz["obj"] = motor.voz_ref(ref_wav)
+        voz["lista"] = True
+
+    gap = int(float(cfg.get("pausa_entre_tomas", 0.22)) * 24000)
     for i, b in enumerate(bloques):
         if avance:
             avance(i, len(bloques))
         texto = (b.get("tts") or b["en"]).strip()
-        h = hashlib.md5((texto + ref_hash + cfg.get("modo_clon", "icl") + str(SIMULAR)).encode()).hexdigest()[:12]
+        h = _hash_bloque(texto, ref_hash, cfg)
         wav_p, meta_p = tts_dir / f"b{b['id']:03d}.wav", tts_dir / f"b{b['id']:03d}.json"
-        if wav_p.exists() and meta_p.exists() and leer_json(meta_p).get("hash") == h:
+        usable = False
+        if wav_p.exists() and meta_p.exists():
+            meta = leer_json(meta_p)
+            if meta.get("hash") == h and not (meta.get("xvector") and not cfg.get("respaldo_xvector", False)):
+                if SIMULAR:
+                    usable = True
+                else:
+                    preparar_voz()
+                    if meta.get("parecido") is None and voz["h"] is not None:
+                        # clip de una version anterior: se mide si suena a la muestra (los que no, se rehacen)
+                        y0, sr0 = sf.read(str(wav_p), dtype="float32")
+                        par = motor.parecido(motor.huella(y0, sr0), voz["h"])
+                        meta["parecido"] = None if par is None else round(par, 3)
+                        escribir_json(meta_p, meta)
+                    usable = (meta.get("parecido") is None or voz["umbral"] is None
+                              or meta["parecido"] >= voz["umbral"])
+        if usable:
             y, sr = sf.read(str(wav_p), dtype="float32")
             meta = leer_json(meta_p)
         else:
-            motor.cargar_tts()
-            if prompt is None and not SIMULAR:
-                prompt = motor.prompt(ref_wav, ref_txt)
-            est = estimar_duracion(texto)
-            mejor = None
-            fugas = 0
-            for intento in range(intentos_max + 1):
-                seed = int(cfg.get("semilla", 1234)) + b["id"] * 100 + intento
-                usar_xv = fugas >= 2 or intento == intentos_max  # respaldo sin "continuar" la referencia
-                if usar_xv and prompt_xv is None and not SIMULAR:
-                    prompt_xv = motor.prompt_xvector(ref_wav)
-                y, sr = motor.generar(texto, prompt_xv if usar_xv else prompt, seed)
-                y = recortar_silencios(y, sr)
-                dur = len(y) / sr
-                oido = motor.escuchar(y, sr)
-                # comparar contra el texto hablado y contra el subtitulo (Whisper escribe "27" en vez de "twenty-seven")
-                err = min(wer(texto, oido), wer(b["en"], oido)) if oido is not None else 0.0
-                fuga = (palabra_extra_inicial(texto, oido, ref_txt) and palabra_extra_inicial(b["en"], oido, ref_txt))
-                fugas += int(fuga)
-                malo_dur = dur < est * 0.45 or dur > est * 2.2 + 1.0
-                score = err * 3 + (2.0 if malo_dur else 0.0) + (3.0 if fuga else 0.0) + (0.3 if usar_xv else 0.0)
-                cand = {"y": y, "sr": sr, "seed": seed, "dur": round(dur, 2), "wer": round(err, 3),
-                        "oido": oido, "score": score, "intento": intento + 1, "fuga": fuga, "xvector": usar_xv}
-                if mejor is None or score < mejor["score"]:
-                    mejor = cand
-                if err <= float(cfg.get("wer_max", 0.2)) and not malo_dur and not fuga:
-                    break
-                if intento == intentos_max - 1 and not fugas and mejor["score"] < 2:
-                    break  # sin fugas: no hace falta el intento extra
-                motivo = "palabra extra al inicio" if fuga else f"wer {err:.2f}, {dur:.1f}s"
-                log(f"    bloque {b['id']}: intento {intento + 1} flojo ({motivo}) -> reintento")
-            y, sr = mejor["y"], mejor["sr"]
-            meta = {k: v for k, v in mejor.items() if k not in ("y", "sr")}
-            meta.update(hash=h, texto=texto)
+            if wav_p.exists() and meta_p.exists() and leer_json(meta_p).get("hash") == h:
+                rehechos += 1
+                viejo = leer_json(meta_p)
+                razon = ("salio con voz generica (respaldo x-vector)" if viejo.get("xvector")
+                         else f"la voz no se parecia a la muestra ({viejo.get('parecido')})")
+                log(f"  bloque {b.get('n', b['id'])}: lo rehago, {razon}")
+            preparar_voz()
+            piezas = trozos_tts(texto, float(cfg.get("max_seg_toma", MAX_SEG_TTS)))
+            subs = trozos_tts(b["en"], float(cfg.get("max_seg_toma", MAX_SEG_TTS)))
+            if len(subs) != len(piezas):
+                subs = piezas
+            semilla = int(cfg.get("semilla", 1234)) + b["id"] * 100
+            tomas = []
+            for k, (pz, sub) in enumerate(zip(piezas, subs)):
+                et = f"bloque {b['id']}" + (f" (parte {k + 1}/{len(piezas)})" if len(piezas) > 1 else "")
+                tomas.append(_mejor_toma(motor, pz, sub, cfg, prompts, ref_txt, voz["h"], voz["umbral"], voz["obj"],
+                                         semilla + 17 * k, et, idioma))
+            sr = tomas[0]["sr"]
+            if len(tomas) == 1:
+                y = tomas[0]["y"]
+            else:
+                g = np.zeros(int(gap * sr / 24000), np.float32)
+                y = np.concatenate([x for t in tomas for x in (np.asarray(t["y"], np.float32), g)][:-1])
+            pars = [t["parecido"] for t in tomas if t["parecido"] is not None]
+            meta = {"seed": tomas[0]["seed"], "dur": round(len(y) / sr, 2), "wer": max(t["wer"] for t in tomas),
+                    "oido": " ".join(t["oido"] or "" for t in tomas).strip() if any(t["oido"] for t in tomas) else None,
+                    "score": round(sum(t["score"] for t in tomas), 3), "intento": max(t["intento"] for t in tomas),
+                    "fuga": any(t["fuga"] for t in tomas), "xvector": any(t["xvector"] for t in tomas),
+                    "parecido": min(pars) if pars else None, "tomas": len(tomas), "hash": h, "texto": texto,
+                    "version_voz": VERSION_VOZ}
             sf.write(str(wav_p), y, sr)
             escribir_json(meta_p, meta)
-            log(f"  bloque {b.get('n', b['id']):3d}/{len(bloques)}  {meta['dur']:5.1f}s  wer {meta['wer']:.2f}  {texto[:60]}")
+            par_txt = f"  voz {meta['parecido']:.2f}" if meta["parecido"] is not None else ""
+            log(f"  bloque {b.get('n', b['id']):3d}/{len(bloques)}  {meta['dur']:5.1f}s  wer {meta['wer']:.2f}{par_txt}"
+                + (f"  ({meta['tomas']} tomas)" if meta["tomas"] > 1 else "") + f"  {texto[:60]}")
         if sr != SR:
-            y = librosa.resample(y, orig_sr=sr, target_sr=SR).astype(np.float32)
+            y = librosa.resample(np.asarray(y, np.float32), orig_sr=sr, target_sr=SR).astype(np.float32)
         clips.append(y)
-        informe.append({"id": b["id"], **{k: meta.get(k) for k in ("dur", "wer", "intento", "seed", "oido", "fuga", "xvector")}})
+        informe.append({"id": b["id"], **{k: meta.get(k) for k in ("dur", "wer", "intento", "seed", "oido", "fuga",
+                                                                   "xvector", "parecido", "tomas")}})
+    if rehechos:
+        log(f"  {rehechos} bloque(s) rehecho(s) para que toda la voz sea la misma")
+    if voz["umbral"] is not None:
+        flojos = [x["id"] for x in informe if x.get("parecido") is not None and x["parecido"] < voz["umbral"]]
+        if flojos:
+            log(f"  Bloques con la voz poco parecida a la muestra (escuchalos): {flojos}")
     return clips, informe
+
+
+def revisar_voz(motor, w, bloques, cfg, ref_wav, ref_txt):
+    """Para doblajes hechos con una version anterior: mide si cada clip guardado suena a la muestra. Devuelve la
+    lista de bloques que hay que rehacer (vacia si todo esta bien). No genera nada."""
+    import soundfile as sf
+    tts_dir = w / "tts"
+    ref_hash = hashlib.md5(ref_wav.read_bytes() + ref_txt.encode()).hexdigest()[:10]
+    malos, preparado = [], False
+    umbral = h_ref = None
+    for b in bloques:
+        texto = (b.get("tts") or b["en"]).strip()
+        h = _hash_bloque(texto, ref_hash, cfg)
+        wav_p, meta_p = tts_dir / f"b{b['id']:03d}.wav", tts_dir / f"b{b['id']:03d}.json"
+        if not (wav_p.exists() and meta_p.exists()):
+            malos.append(b["id"])
+            continue
+        meta = leer_json(meta_p)
+        if meta.get("hash") != h or (meta.get("xvector") and not cfg.get("respaldo_xvector", False)):
+            malos.append(b["id"])
+            continue
+        if SIMULAR:
+            continue
+        if not preparado:
+            motor.cargar_tts()
+            h_ref, umbral, _ = motor.voz_ref(ref_wav)
+            preparado = True
+        if umbral is None:
+            continue
+        if meta.get("parecido") is None:
+            y, sr = sf.read(str(wav_p), dtype="float32")
+            par = motor.parecido(motor.huella(y, sr), h_ref)
+            meta["parecido"] = None if par is None else round(par, 3)
+            escribir_json(meta_p, meta)
+        if meta.get("parecido") is not None and meta["parecido"] < umbral:
+            malos.append(b["id"])
+    return malos
 
 
 # ---------------------------------------------------------------- ensamblado
@@ -1293,6 +1549,7 @@ def doblar_ajustando_video(d, w, cfg, es, bloques, clips, informe, video, out_mp
                                        "salida": out_mp4.name, "duracion_original": dur_total,
                                        "duracion_nueva": total, "tramos": segs, "bloques": informe,
                                        "colocados": colocados, "revisar_wer": [x["id"] for x in flojos],
+                                       "voz_dudosa": _voz_dudosa(informe, cfg),
                                        "canciones": [{"t0": c["t0"], "t1": c["t1"], "accion": c["accion"],
                                                       "modo": c.get("modo"), "voz_cambiada": c.get("voz_cambiada"),
                                                       "trozos_cantados": c.get("cantados", 0)} for c in cantos],
@@ -1308,7 +1565,17 @@ def _anotar_voz(w, ref_hash, canto_cfg=None):
         inf = leer_json(p)
         inf["ref_hash"] = ref_hash
         inf["canto_cfg"] = canto_cfg
+        inf["version_voz"] = VERSION_VOZ
         escribir_json(p, inf)
+
+
+def _voz_dudosa(informe, cfg):
+    """Bloques cuya voz quedo menos parecida a la muestra (para escucharlos)."""
+    pars = [x["parecido"] for x in informe if x.get("parecido") is not None]
+    if not pars:
+        return []
+    med = float(np.median(pars))
+    return [x["id"] for x in informe if x.get("parecido") is not None and x["parecido"] < med - 0.15]
 
 
 def canto_ajustes(cfg):
@@ -1354,7 +1621,30 @@ def doblar(d, cfg, motor):
     canto_cfg = canto_ajustes(cfg) if tramos_canto else None
     if tramos_canto and previo.get("canto_cfg") != canto_cfg:
         misma_voz = False  # cambio la forma de cantar (version del canto, afinacion...): se rehace
-    if out_mp4.exists() and not FORZAR and misma_voz and all(out_mp4.stat().st_mtime > f.stat().st_mtime for f in fuentes):
+    al_dia = out_mp4.exists() and not FORZAR and misma_voz and all(out_mp4.stat().st_mtime > f.stat().st_mtime
+                                                                   for f in fuentes)
+    if al_dia and previo.get("version_voz", 1) < VERSION_VOZ and cfg.get("revisar_voz", True):
+        # doblado con una version anterior: se revisa que toda la voz suene a la muestra (si no, se rehace lo flojo)
+        progreso(d.name, 3, 2, "revisando que la voz sea la misma en todo")
+        bl = en["bloques"]
+        if tramos_canto:
+            bl = [b for b in bl if not pisa_canto(b, tramos_canto)]
+        try:
+            malos = revisar_voz(motor, w, bl, cfg, ref_wav, ref_txt)
+        except Exception:
+            log_error("revisar la voz del doblaje anterior")
+            malos = []
+        if malos:
+            log(f"[{d.name}] {len(malos)} frase(s) con la voz distinta a la muestra: las rehago y armo de nuevo "
+                f"(las demás se reutilizan)")
+            al_dia = False
+        else:
+            p_inf = w / "informe.json"
+            if p_inf.exists():
+                inf = leer_json(p_inf)
+                inf["version_voz"] = VERSION_VOZ
+                escribir_json(p_inf, inf)
+    if al_dia:
         if cfg.get("quemar_subtitulos") and not cfg.get("ajustar_video") and not audio and (w / "mezcla.wav").exists() and (
                 not quemado.exists() or quemado.stat().st_mtime < out_mp4.stat().st_mtime):
             log(f"[{d.name}] doblaje al dia; falta la version con subtitulos grabados")
@@ -1466,6 +1756,7 @@ def doblar(d, cfg, motor):
     frenados = [c for c in colocados if c["factor"] < 1.0]
     desfasados = [c for c in colocados if c["desfase"] > 0.3]
     escribir_json(w / "informe.json", {"lufs_entrada": lufs_in, "bloques": informe, "colocados": colocados,
+                                       "voz_dudosa": _voz_dudosa(informe, cfg),
                                        "revisar_wer": [x["id"] for x in flojos],
                                        "acelerados": [(c["id"], c["factor"]) for c in acelerados],
                                        "desfasados": [(c["id"], c["desfase"]) for c in desfasados]})

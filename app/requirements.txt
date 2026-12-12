@@ -9,3 +9,6 @@ num2words
 pyworld
 # regulador de intensidad: temperatura y uso de la placa NVIDIA (si falta, usa nvidia-smi)
 nvidia-ml-py
+# traduccion en vivo: microfono y parlantes
+sounddevice
+soxr

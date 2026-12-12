@@ -2,9 +2,10 @@
 
 Traduce y dobla **videos o audios** al **inglés, alemán, ruso o castellano**, con la **voz clonada** del que habla
 (o con una muestra de voz que subas), conserva la música y el ambiente original, y agrega **subtítulos**.
+También dice cualquier texto con tu voz y **traduce en vivo** una charla castellano ↔ inglés con la voz de cada uno.
 El idioma original se detecta solo (castellano, inglés, alemán, ruso, francés, italiano, portugués…).
-Todo corre en tu compu: **no necesita API key ni cuentas**. La interfaz se ve clara u oscura según cómo tengas
-configurado Windows (o el navegador).
+Todo corre en tu compu: **no necesita API key ni cuentas**. La interfaz está en castellano o en inglés (selector
+**ES / EN** arriba a la derecha).
 
 ## Qué necesitás
 - Windows con placa de video **NVIDIA** (ideal 12 GB de memoria de video o más).
@@ -20,6 +21,11 @@ de este repositorio y después tocá **Instalar** en la app. Tarda un rato.
 **Traductor de videos** y tocá **Instalar**.
 
 ## Uso
+La interfaz tiene tres pestañas: **Doblar videos**, **Texto a voz** y **En vivo**. Arriba a la derecha se ve la
+temperatura de la placa y si el **regulador de intensidad** está frenando (lo hace solo, antes de que la PC llegue
+al límite, para que no se apague de golpe).
+
+### Doblar videos
 1. Tocá **Iniciar** y después **Abrir interfaz**.
 2. **Elegir…** la carpeta donde están los videos o audios (.mp4, .mov, .mkv, .mp3, .wav, .m4a…).
 3. Elegí el idioma del doblaje (Inglés / Alemán / Ruso / Español) y la voz:
@@ -44,6 +50,18 @@ Mientras trabaja, cada video muestra su barra de avance y abajo el tiempo que fa
 
 No pongas la muestra de voz dentro de la carpeta de los videos: se doblaría como un audio más.
 
+### La misma voz y la misma traducción en todo
+- **Voz:** todo el doblaje usa una sola muestra de la voz. Cada frase que sale se compara con la muestra (con el
+  mismo codificador de voz que usa Qwen3-TTS) y, si no se parece, se rehace. Las frases largas se dicen en tomas
+  cortas, porque en una toma larga la voz se va desdibujando hacia el final. Ya no se usa el respaldo "x-vector",
+  que hacía que algunas frases salieran con una voz genérica.
+- **Doblajes hechos con la versión anterior:** al tocar **Hacer todo** o **Solo doblar**, revisa sola cada frase
+  guardada; las que suenan distintas a la muestra se rehacen y el resto se reutiliza.
+- **Términos:** antes de traducir cada video arma una lista de nombres y términos con su traducción
+  (`_proceso/terminos_XX.json`) y la usa en todos los videos de la carpeta (y en vivo), así se traducen siempre
+  igual. Los términos que ya estaban no cambian. Podés corregirlos ahí, o fijarlos en el glosario
+  (`traducciones`). Cada frase se traduce viendo las 3 anteriores.
+
 ## 🌐 Traductores
 En **Opciones avanzadas → Traductor** elegís quién traduce:
 - **Qwen3-4B** (el de siempre): rápido, ya viene instalado.
@@ -56,14 +74,38 @@ Los dos nuevos se instalan una sola vez desde Pinokio con **Instalar traductores
 (Hy-MT2-7B ~16 GB, Qwen3.5-9B ~19 GB). Al cambiar de traductor se rehacen solas las traducciones automáticas;
 las que revisaste a mano no se tocan. Para comparar, copiá el video doblado antes de cambiar de traductor.
 
-## ✍️ Texto para tu voz
-Abajo de todo está el cuadro **Texto para tu voz**: escribí, pegá o cargá un texto (.txt, .docx, .md o .srt) y
-tocá **Generar audio con mi voz**. Lo dice tu voz clonada (la muestra de voz de la carpeta elegida, en
-*3 · Voz → Muestra de voz propia*) y sale un mp3 en `salida/textos`, que también se escucha ahí mismo.
+## ✍️ Texto a voz
+En la pestaña **Texto a voz**: escribí, pegá o cargá un texto (.txt, .docx, .md o .srt) y tocá **Generar audio con
+mi voz**. Lo dice tu voz clonada (la muestra de voz de la carpeta elegida en *Doblar videos → 3 · Voz → Muestra de
+voz propia*) y sale un mp3 en `salida/textos`, que también se escucha ahí mismo.
 - Lo dice frase por frase y escucha cada una con Whisper: si una no se entiende, la repite.
 - Una línea en blanco entre párrafos hace una pausa más larga.
 - El idioma del texto se detecta solo (o elegilo): castellano, inglés, alemán, ruso, francés, italiano o portugués.
 - Si cambiás algo y generás de nuevo, solo se rehacen las frases que cambiaron.
+
+## 🎙 En vivo (castellano ↔ inglés)
+Traduce en el momento lo que se dice al micrófono y lo dice con la voz de quien habló. Hay unos 2 a 4 segundos de
+demora por frase: el traductor espera a que termine la frase para entenderla.
+
+- **Modo Práctica (1 persona):** hablás en un idioma y te escuchás en el otro con tu propia voz. Sirve para ensayar
+  un discurso. Cada frase se puede repetir, también más lento.
+- **Modo Conversación (2 personas):** el idioma dice quién habla. Lo que se dice en castellano sale en inglés con la
+  voz de la persona A; lo que se dice en inglés sale en castellano con la voz de la persona B. Hablen de a turnos.
+- **Voces:** la muestra de cada persona se toma sola de sus primeros segundos de habla clara (a los ~2 s ya imita la
+  voz; a los 6 s la muestra queda fija y no cambia más). También podés cargar una muestra guardada, o en práctica usar
+  la de la carpeta. **Volver a tomar** la arma de nuevo con lo próximo que diga.
+- **Silenciar el micrófono mientras suena la traducción** (botón): con parlantes dejalo activado para que el
+  micrófono no vuelva a escuchar la traducción. Desactivado, el micrófono queda siempre abierto: usalo con auriculares.
+- **Traductor IA:** Qwen3-4B (el más rápido, recomendado), Hy-MT2-7B o Qwen3.5-9B (necesitan *Instalar
+  traductores*). Usa los mismos términos fijos de la carpeta que el doblaje.
+- **Grabación en pistas MP3:** al tocar **Detener** quedan en `salida/en-vivo/<fecha>/` pistas separadas y
+  sincronizadas (original de cada persona, traducción con la voz de cada una y la charla completa) y la transcripción.
+- **Opciones avanzadas:** voz rápida (Qwen3-TTS 0.6B) o de mejor parecido (1.7B; en automático elige según la memoria
+  de la placa), cuánta pausa cierra una frase y la sensibilidad del micrófono.
+
+Usa Whisper, el traductor y Qwen3-TTS a la vez: con Qwen3-4B en 4 bits (si están instalados los traductores) y la voz
+0.6B entra en una placa de 12 GB. La primera vez baja la voz rápida (~2 GB). Avisale a la otra persona que su voz se
+clona.
 
 ## 🎵 Canciones (opcional)
 Si un video o audio tiene partes cantadas, la app las detecta sola y las **vuelve a cantar en el idioma del
@@ -103,5 +145,4 @@ Importante: cloná solo voces de personas que te hayan dado permiso.
 Demucs (Meta), Whisper (OpenAI), Qwen3-TTS, Qwen3 y Qwen3.5 (Alibaba), Hy-MT2 (Tencent, Apache 2.0), YingMusic-Singer-Plus (ASLP-lab, CC BY 4.0; su VAE
 es de Stable Audio Open, Stability AI Community License), YingMusic-SVC (GiantAILab, código MIT; usa RMVPE,
 CAM++ de FunASR, BigVGAN v2 de NVIDIA y Whisper), detector de sonidos AST (MIT), espeak-ng, y las capas
-de descript-audio-codec (MIT) en `app/canto/dac_min`. Letra de la interfaz: Lexend (SIL Open Font License,
-`app/fuentes/OFL.txt`).
+de descript-audio-codec (MIT) en `app/canto/dac_min`. Micrófono y parlantes: sounddevice (PortAudio) y soxr.
