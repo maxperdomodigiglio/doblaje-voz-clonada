@@ -59,7 +59,7 @@ const itemTraductor = () => traductoresInstalados() ? {
 module.exports = {
   version: "3.7",
   title: "Traductor de videos",
-  description: "Traduce y dobla videos o audios (ingles, aleman, ruso o espanol) con voz clonada y subtitulos, todo local: Demucs + Whisper + Qwen",
+  description: "Traduce y dobla videos o audios (ingles, aleman, ruso o espanol) con voz clonada y subtitulos, y traduce en vivo castellano-ingles con la voz de cada uno. Todo local: Demucs + Whisper + Qwen",
   icon: "icon.png",
   menu: async (kernel, info) => {
     const r = {
@@ -90,7 +90,7 @@ module.exports = {
         return [{
           default: true,
           icon: "fa-solid fa-rocket",
-          text: "<div><strong>Abrir interfaz</strong><div>Carpeta, idioma, voz y Hacer todo</div></div>",
+          text: "<div><strong>Abrir interfaz</strong><div>Doblar videos, texto a voz y traduccion en vivo</div></div>",
           href: local.url,
         }, {
           icon: "fa-solid fa-terminal",
@@ -103,7 +103,7 @@ module.exports = {
     return [{
       default: true,
       icon: "fa-solid fa-power-off",
-      text: "<div><strong>Iniciar</strong><div>Abre la interfaz del doblaje</div></div>",
+      text: "<div><strong>Iniciar</strong><div>Abre la interfaz (doblaje, texto a voz y en vivo)</div></div>",
       href: "start.js",
     }, itemCanto(), itemTraductor(), {
       icon: "fa-solid fa-plug",

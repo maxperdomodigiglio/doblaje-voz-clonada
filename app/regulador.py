@@ -303,10 +303,19 @@ class Supervisor(threading.Thread):
     def texto(self):
         return self.c.texto() if (self.c is not None and self.pid_activo()) else ""
 
+    def _aviso(self, e):
+        """Deja constancia del error sin llenar la consola: el mismo error se repite como mucho cada 60 s."""
+        clave = f"{type(e).__name__}: {e}"
+        ahora = time.time()
+        if clave != getattr(self, "_ult_err", None) or ahora - getattr(self, "_t_err", 0.0) >= 60:
+            print(f"[regulador] aviso: {clave} (sigue funcionando)", flush=True)
+            self._ult_err, self._t_err = clave, ahora
+
     def run(self):
         if self.c is None:
             return
         while True:
+            pid = suspendido = None
             try:
                 pid = self.pid_activo()
                 if not pid:
@@ -332,8 +341,17 @@ class Supervisor(threading.Thread):
                         with self.candado:
                             if not self.pausa_usuario():  # si el usuario pausó mientras tanto, queda en su pausa
                                 self.suspender(pid, False)
+                                suspendido = False
                 else:
                     frenar = 0.0
                 time.sleep(max(0.05, self.PERIODO - frenar))
-            except Exception:
+            except Exception as e:
+                self._aviso(e)
+                if suspendido and pid:  # nunca dejar el trabajo congelado por un error del regulador
+                    try:
+                        with self.candado:
+                            if not self.pausa_usuario():
+                                self.suspender(pid, False)
+                    except Exception as e2:
+                        self._aviso(e2)
                 time.sleep(self.PERIODO)

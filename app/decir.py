@@ -113,8 +113,7 @@ def main(cfg):
         log(f"Idioma del texto: {ORIGENES[cod][1]} (detectado)")
     else:
         log(f"Idioma del texto: {ORIGENES[cod][1]}")
-    cfg.update(idioma_codigo=cod, idioma_destino=ORIGENES[cod][0])
-    p3.ISO3 = ORIGENES[cod][2]
+    cfg.update(idioma_codigo=cod, idioma_destino=ORIGENES[cod][0], idioma_iso3=ORIGENES[cod][2])
 
     m = Path(cfg.get("voz_muestra") or "")
     if not ((m / "ref.wav").exists() and (m / "ref.txt").exists()):
@@ -161,7 +160,8 @@ def main(cfg):
     sal = carpeta_salida(cfg) / "textos"
     sal.mkdir(parents=True, exist_ok=True)
     nombre = nombre_archivo(texto)
-    final = p3.exportar_audio(norm, sal / f"{nombre}.mp3", titulo=" ".join(texto.split()[:10]))
+    final = p3.exportar_audio(norm, sal / f"{nombre}.mp3", titulo=" ".join(texto.split()[:10]),
+                              iso3=p3.iso3_destino(cfg))
     (sal / f"{nombre}.txt").write_text(texto + "\n", encoding="utf-8")
     flojas = [(f, r) for (f, _), r in zip(lista, informe) if (r.get("wer") or 0) > float(cfg.get("wer_max", 0.2))]
     escribir_json(carpeta_proceso(cfg) / "textos" / "ultimo.json",

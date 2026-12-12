@@ -1,8 +1,14 @@
 {
-  "_nota": "Glosario general, para todas las carpetas. Cada carpeta puede tener el suyo en <carpeta>/_proceso/glosario.json, con el mismo formato, y se suman. correcciones_es: arreglos fijos de la transcripcion en castellano [patron, reemplazo]; nombres: nombres propios que tienen que quedar bien escritos; pronunciacion: como tiene que decir la voz algunas palabras, por idioma.",
+  "_nota": "Glosario general, para todas las carpetas. Cada carpeta puede tener el suyo en <carpeta>/_proceso/glosario.json, con el mismo formato, y se suman. correcciones_es: arreglos fijos de la transcripcion en castellano [patron, reemplazo]; nombres: nombres propios que tienen que quedar bien escritos; pronunciacion: como tiene que decir la voz algunas palabras, por idioma; traducciones: como se traduce siempre un nombre o un termino, por idioma de destino (ej. {\"en\": {\"la fiaca\": \"laziness\"}}). Ademas, al traducir se arma sola la lista <carpeta>/_proceso/terminos_<idioma>.json, que tambien se puede corregir.",
   "correcciones_es": [],
   "nombres": [],
   "pronunciacion": {
+    "en": {},
+    "de": {},
+    "ru": {},
+    "es": {}
+  },
+  "traducciones": {
     "en": {},
     "de": {},
     "ru": {},

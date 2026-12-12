@@ -182,7 +182,7 @@ def _respuesta_simulada(usuario):
 # ---------------------------------------------------------------- glosario
 def cargar_glosario(cfg=None):
     """El glosario general (app/glosario.json) mas el de la carpeta (<carpeta>/_proceso/glosario.json), si hay."""
-    glos = {"correcciones_es": [], "nombres": [], "pronunciacion": {}}
+    glos = {"correcciones_es": [], "nombres": [], "pronunciacion": {}, "traducciones": {}}
     rutas = [APP_DIR / "glosario.json"]
     if cfg is not None:
         rutas.append(carpeta_proceso(cfg) / "glosario.json")
@@ -195,6 +195,8 @@ def cargar_glosario(cfg=None):
         glos["nombres"] += [n for n in g.get("nombres", []) if n not in glos["nombres"]]
         for cod, pal in g.get("pronunciacion", {}).items():
             glos["pronunciacion"].setdefault(cod, {}).update(pal)
+        for cod, pares in g.get("traducciones", {}).items():  # traducciones fijas: {"en": {"término": "term"}}
+            glos["traducciones"].setdefault(cod, {}).update(pares)
     return glos
 
 
@@ -202,6 +204,135 @@ def aplicar_glosario_es(texto, glos):
     for patron, reemplazo in glos.get("correcciones_es", []):
         texto = re.sub(patron, reemplazo, texto, flags=re.IGNORECASE)
     return texto
+
+
+# ---------------------------------------------------------------- terminos: la misma traduccion en todo
+# Para que un nombre o un concepto se traduzca siempre igual (en todo el video y en todos los de la carpeta), antes
+# de traducir se arma una lista de terminos con su traduccion. Queda en <carpeta>/_proceso/terminos_<idioma>.json:
+# se puede corregir a mano ("fijo": true para que nunca cambie) y la usan tambien las otras pestañas (en vivo).
+VERSION_TERMINOS = 1
+SIS_TERMINOS = (
+    "You prepare a terminology list so that a video is translated consistently from {src} into {lang}. "
+    "About the video (written in Spanish): {contexto}\n"
+    "From the transcript below, list ONLY: names of people, places, organisations, brands and works (books, songs, "
+    "films), plus specialised terms or recurring key concepts that must always be translated the same way. "
+    "Do not list common words. For each one give the form a professional translator would use in {lang} (names of "
+    "people usually stay as they are).\n"
+    "Answer with one item per line, exactly as: source term => {lang} term. Nothing else. If there are none, "
+    "answer: NONE"
+)
+
+
+def _norm_frase(t):
+    return " ".join(normalizar_palabras(t or ""))
+
+
+def contiene(texto, frase):
+    """True si la frase aparece en el texto como palabras enteras (sin importar mayusculas ni acentos)."""
+    f = _norm_frase(frase)
+    return bool(f) and f" {f} " in f" {_norm_frase(texto)} "
+
+
+def archivo_terminos(cfg, cod=None):
+    return carpeta_proceso(cfg) / f"terminos_{cod or cfg['idioma_codigo']}.json"
+
+
+def cargar_terminos(cfg, cod=None, glos=None):
+    """{termino_origen: {"tr", "nombre", "fijo"}}: la memoria de la carpeta mas las traducciones fijas del glosario."""
+    cod = cod or cfg["idioma_codigo"]
+    terms = {}
+    p = archivo_terminos(cfg, cod)
+    if p.exists():
+        try:
+            terms = {k: dict(v) for k, v in leer_json(p).get("terminos", {}).items() if v.get("tr")}
+        except Exception:
+            terms = {}
+    for k, v in ((glos or {}).get("traducciones", {}).get(cod, {}) or {}).items():
+        if k and v:
+            terms[k] = {"tr": v, "nombre": k[:1].isupper(), "fijo": True}
+    return terms
+
+
+def terminos_de(texto, terms, maximo=24):
+    """Los terminos que aparecen en el texto (los mas largos primero), como [(origen, traduccion, dato)]."""
+    hallados = [(k, v["tr"], v) for k, v in terms.items() if contiene(texto, k)]
+    hallados.sort(key=lambda x: -len(x[0]))
+    return hallados[:maximo]
+
+
+_COMUNES = set("hola gracias bueno bien si sí no claro okay ok hello hi thanks thank yes well right "
+               "señor señora gente cosa cosas vez dia día hoy".split())
+
+
+def _parsear_terminos(resp, texto):
+    pares = {}
+    for linea in (resp or "").splitlines():
+        m = re.match(r"\s*(?:[-*•\d.)]+\s*)?(.+?)\s*(?:=>|->|→)\s*(.+?)\s*$", linea)
+        if not m:
+            continue
+        a, b = m.group(1).strip(" \"'«»“”"), m.group(2).strip(" \"'«»“”.")
+        if not a or not b or len(a) > 60 or len(b) > 80 or a.upper() == "NONE":
+            continue
+        if not contiene(texto, a):  # que no invente terminos que no estan
+            continue
+        if _norm_frase(a) in _COMUNES or len(_norm_frase(a)) < 3:  # palabras de todos los dias: no son terminos
+            continue
+        pares[a] = b
+    return pares
+
+
+def actualizar_terminos(d, cfg, llm, textos, src):
+    """Busca los terminos del capitulo y los suma a la memoria de la carpeta. Los que ya estaban no se cambian
+    (asi se traducen igual que en los capitulos anteriores)."""
+    cod = cfg["idioma_codigo"]
+    if src == cod or not cfg.get("terminos", True):
+        return
+    p = archivo_terminos(cfg, cod)
+    data = leer_json(p) if p.exists() else {}
+    data.setdefault("_nota", "Terminos que la traduccion mantiene iguales en toda la carpeta. Podés corregir 'tr'; "
+                             "con \"fijo\": true no cambia nunca. Se suman solos al traducir cada video.")
+    data.setdefault("terminos", {})
+    data.setdefault("capitulos", {})
+    texto = " ".join(textos)
+    huella_txt = hashlib.md5(f"{VERSION_TERMINOS}|{clave_traductor(cfg)}|{texto}".encode()).hexdigest()[:12]
+    if data["capitulos"].get(d.name) == huella_txt:
+        return
+    log(f"[{d.name}] Buscando nombres y términos para traducirlos siempre igual...")
+    sis = SIS_TERMINOS.format(src=ORIGENES.get(src, (src,))[0], lang=cfg["idioma_destino"],
+                              contexto=cfg.get("contexto") or CONTEXTO)
+    nuevos = {}
+    tam = int(cfg.get("terminos_tanda", 3500))
+    trozos, actual = [], ""
+    for t in textos:
+        if actual and len(actual) + len(t) > tam:
+            trozos.append(actual)
+            actual = ""
+        actual = (actual + " " + t).strip()
+    if actual:
+        trozos.append(actual)
+    for tz in trozos:
+        if SIMULAR:
+            resp = "\n".join(f"{w} => {w}" for w in sorted(set(re.findall(r"(?<![.!?] )\b[A-ZÁÉÍÓÚÑ][a-záéíóúñ]{3,}", tz)))[:5])
+        else:
+            try:
+                resp = llm.chat(sis, "Transcript:\n<<<TEXTO>>>\n" + tz, max_new_tokens=500)
+            except Exception:
+                log_error("buscar terminos (sigo sin la lista)")
+                continue
+        for a, b in _parsear_terminos(resp, tz).items():
+            nuevos.setdefault(a, b)
+    agregados = 0
+    for a, b in nuevos.items():
+        ya = next((k for k in data["terminos"] if _norm_frase(k) == _norm_frase(a)), None)
+        if ya:
+            continue  # ya tenia su traduccion: se mantiene la de antes
+        data["terminos"][a] = {"tr": b, "nombre": a[:1].isupper(), "fijo": False, "desde": d.name}
+        agregados += 1
+    data["capitulos"][d.name] = huella_txt
+    escribir_json(p, data)
+    if agregados:
+        muestra = ", ".join(f"{a} → {data['terminos'][a]['tr']}" for a in list(nuevos)[:8] if a in data["terminos"])
+        log(f"  {agregados} término(s) nuevos ({len(data['terminos'])} en la carpeta): {muestra}")
 
 
 # ---------------------------------------------------------------- 1) correccion del castellano
@@ -322,13 +453,32 @@ def _limpiar(tr, cfg):
     return " ".join(tr.split())
 
 
-def pedido_especialista(cfg, src, txt, previos, sig, ref_en=None):
+def bloque_terminos(terminos, L, forzar=False):
+    """Las traducciones fijas de los terminos que aparecen en el fragmento, para el pedido."""
+    if not terminos:
+        return ""
+    lista = "\n".join(f"- {a} => {b}" for a, b, _ in terminos)
+    if forzar:
+        return (f"MANDATORY terminology: the previous answer did not use these. Use exactly these {L} forms:\n"
+                f"{lista}\n\n")
+    return (f"Terminology (use exactly these {L} forms, the same as in the rest of the video):\n{lista}\n\n")
+
+
+def faltan_terminos(tr, terminos):
+    """Los nombres y terminos fijos cuya traduccion no aparece en el resultado (los comunes no se exigen: pueden ir
+    declinados o en plural)."""
+    return [(a, b, v) for a, b, v in terminos if (v.get("nombre") or v.get("fijo")) and not contiene(tr, b)]
+
+
+def pedido_especialista(cfg, src, txt, previos, sig, ref_en=None, terminos=None, forzar=False):
     """El formato que recomienda Hy-MT2: informacion de fondo + estilo + texto a traducir."""
     L = cfg["idioma_destino"]
     origen = ORIGENES.get(src, (src,))[0]
     fondo = [f"About the video (written in Spanish): {cfg.get('contexto') or CONTEXTO}",
              f"It is a voice-over dub from {origen}: the speaker talks in first person and the translation is read "
              f"aloud over the same time slot, so it must be about as long as the original."]
+    if terminos:
+        fondo.append(bloque_terminos(terminos, L, forzar).strip())
     if previos:
         fondo.append("Previous fragments, already translated:\n"
                      + "\n".join(f"{origen}: {b['es']}\n{L}: {b['tr']}" for b in previos))
@@ -348,10 +498,13 @@ def pedido_especialista(cfg, src, txt, previos, sig, ref_en=None):
             f"*[Source Text]*\n{txt}")
 
 
-def traducir_bloques(bloques, llm, cfg, ref_en=None, avance=None, parcial=None, src="es"):
-    """parcial: archivo donde se guarda cada bloque traducido, para retomar si se corta o se detiene."""
+def traducir_bloques(bloques, llm, cfg, ref_en=None, avance=None, parcial=None, src="es", terms=None):
+    """parcial: archivo donde se guarda cada bloque traducido, para retomar si se corta o se detiene.
+    terms: memoria de terminos (cargar_terminos): cada nombre o concepto se traduce siempre igual."""
     sis = sistema_traduccion(cfg, src)
     L = cfg["idioma_destino"]
+    terms = terms or {}
+    n_ctx = int(cfg.get("contexto_bloques", 3))
     hechos, avisos = [], []
     cache = {}
     if parcial and parcial.exists():
@@ -363,32 +516,58 @@ def traducir_bloques(bloques, llm, cfg, ref_en=None, avance=None, parcial=None, 
         if avance:
             avance(i, len(bloques))
         quien = "" if clave_traductor(cfg) == TRADUCTOR_BASE else clave_traductor(cfg) + "|"
-        clave = hashlib.md5(f"{quien}{cfg['idioma_codigo']}|{txt}|{ref_en[i] if ref_en else ''}".encode()).hexdigest()[:16]
+        tb = terminos_de(txt, terms)
+        firma_t = ";".join(f"{a}={b}" for a, b, _ in tb)
+        clave = hashlib.md5(f"{quien}{cfg['idioma_codigo']}|{txt}|{ref_en[i] if ref_en else ''}|{firma_t}".encode()
+                            ).hexdigest()[:16]
         if clave in cache:
             hechos.append({"es": txt, "tr": cache[clave]})
             continue
-        previos = hechos[-2:]
+        previos = hechos[-n_ctx:] if n_ctx > 0 else []
         ctx = "".join(f"ES: {b['es']}\n{L}: {b['tr']}\n" for b in previos)
         sig = bloques[i + 1][2] if i + 1 < len(bloques) else ""
-        usuario = ((f"Previous fragments (context only, already translated):\n{ctx}\n" if ctx else "")
-                   + (f"Next fragment (context only, do not translate): {sig}\n\n" if sig else "")
-                   + (f"Approved English translation of this same fragment (use it to understand names and meaning; "
-                      f"translate from the Spanish): {ref_en[i]}\n\n" if ref_en and L != "English" else "")
-                   + f"Translate this fragment into {L}:\n<<<FRAGMENTO>>>\n{txt}")
+
+        def armar(forzar=False, faltan=None):
+            return ((f"Previous fragments (context only, already translated; keep the same terms, tone and form "
+                     f"of address):\n{ctx}\n" if ctx else "")
+                    + (f"Next fragment (context only, do not translate): {sig}\n\n" if sig else "")
+                    + bloque_terminos(faltan if forzar else tb, L, forzar)
+                    + (f"Approved English translation of this same fragment (use it to understand names and meaning; "
+                       f"translate from the Spanish): {ref_en[i]}\n\n" if ref_en and L != "English" else "")
+                    + f"Translate this fragment into {L}:\n<<<FRAGMENTO>>>\n{txt}")
+
         tr, problema = "", "vacia"
-        for intento, temp in enumerate((0.0, 0.4)):
+        faltan = []
+        mejor = None  # (tiene problema, terminos que faltan, traduccion, problema, faltan)
+        for intento, temp in enumerate((0.0, 0.0, 0.4)):
+            forzar = bool(faltan) and intento > 0
+            if intento == 1 and not faltan:
+                continue  # el segundo intento es solo para exigir los terminos que faltaron
             try:
                 if llm.especialista:
-                    pedido = pedido_especialista(cfg, src, txt, previos, sig, ref_en[i] if ref_en else None)
+                    pedido = pedido_especialista(cfg, src, txt, previos, sig, ref_en[i] if ref_en else None,
+                                                 terminos=faltan if forzar else tb, forzar=forzar)
                     tr = _limpiar(llm.traducir(pedido, max_new_tokens=80 + len(txt), semilla=1234 + 7 * intento), cfg)
                 else:
-                    tr = _limpiar(llm.chat(sis, usuario, max_new_tokens=80 + len(txt), temperatura=temp), cfg)
+                    tr = _limpiar(llm.chat(sis, armar(forzar, faltan), max_new_tokens=80 + len(txt),
+                                           temperatura=temp), cfg)
             except Exception:
                 log_error(f"traduccion del bloque {i + 1}")
                 tr = ""
             problema = _problema_traduccion(txt, tr, cfg["idioma_codigo"], src) if not SIMULAR else None
-            if not problema:
+            faltan_ahora = faltan_terminos(tr, tb) if (tr and not SIMULAR) else []
+            cand = (bool(problema), len(faltan_ahora), tr, problema, faltan_ahora)
+            if mejor is None or cand[:2] < mejor[:2]:
+                mejor = cand
+            if not problema and not faltan_ahora:
                 break
+            if not problema and intento >= 1:
+                break  # ya se exigio una vez: queda la mejor (se avisa abajo)
+            faltan = faltan_ahora or faltan
+        _, _, tr, problema, faltan = mejor
+        if faltan and not problema:
+            avisos.append((i + 1, s, "no usó la traducción fija de: " + ", ".join(f"{a} → {b}" for a, b, _ in faltan),
+                           txt, tr))
         if problema:
             avisos.append((i + 1, s, problema, txt, tr))
         hechos.append({"es": txt, "tr": tr or txt})
@@ -484,7 +663,8 @@ def traducir_capitulo(d, cfg, llm, glos):
         log(f"[{d.name}] Traduciendo {len(bloques)} bloques al {cfg['idioma_nombre']} "
             f"(con la version en ingles revisada de referencia)...")
         trads, avisos = traducir_bloques(bloques, llm, cfg, ref_en=[b["en"] for b in en_rev],
-                                         avance=lambda i, n: av_trad(i, n, base=3), parcial=parcial, src=src)
+                                         avance=lambda i, n: av_trad(i, n, base=3), parcial=parcial, src=src,
+                                         terms=cargar_terminos(cfg, glos=glos))
     else:
         corr = es_corregido(d, es, llm, glos, av_corr, src)
         segs = corr["segmentos"]
@@ -506,8 +686,15 @@ def traducir_capitulo(d, cfg, llm, glos):
             log(f"[{d.name}] El audio ya esta en {cfg['idioma_nombre']}: no traduzco, solo cambio la voz")
             trads, avisos = [b[2] for b in bloques], []
         else:
-            log(f"[{d.name}] Traduciendo {len(bloques)} bloques al {cfg['idioma_nombre']}...")
-            trads, avisos = traducir_bloques(bloques, llm, cfg, avance=av_trad, parcial=parcial, src=src)
+            progreso(d.name, 2, 29, "buscando nombres y términos")
+            try:
+                actualizar_terminos(d, cfg, llm, [b[2] for b in bloques], src)
+            except Exception:
+                log_error("lista de terminos (sigo sin ella)")
+            terms = cargar_terminos(cfg, glos=glos)
+            log(f"[{d.name}] Traduciendo {len(bloques)} bloques al {cfg['idioma_nombre']}"
+                + (f" ({len(terms)} términos fijos en la carpeta)" if terms else "") + "...")
+            trads, avisos = traducir_bloques(bloques, llm, cfg, avance=av_trad, parcial=parcial, src=src, terms=terms)
 
     cod = cfg["idioma_codigo"]
     salida = []

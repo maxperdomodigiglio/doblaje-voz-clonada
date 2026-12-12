@@ -29,40 +29,42 @@ def separar(wav_in, voz_out, fondo_out, cfg):
         k.setdefault("weights_only", False)
         return _orig_load(*a, **k)
 
-    torch.load = _load
-    from demucs.apply import apply_model
-    from demucs.pretrained import get_model
-
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     nombre = cfg.get("demucs_modelo", "htdemucs_ft")
     log(f"  Demucs ({nombre}) en {dev}...")
-    model = get_model(nombre)
-    model.eval()
-
     x, sr = sf.read(str(wav_in), dtype="float32", always_2d=True)
     x = torch.from_numpy(x.T.copy())
-    if sr != model.samplerate:
-        import julius
-        x = julius.resample_frac(x, sr, model.samplerate)
-        sr = model.samplerate
-    if x.shape[0] == 1:
-        x = x.repeat(2, 1)
-    x = x[:2]
-    ref = x.mean(0)
-    m, s = ref.mean(), ref.std() + 1e-8
-    with torch.no_grad():
-        out = apply_model(model, ((x - m) / s)[None], device=dev, shifts=1, split=True, overlap=0.25,
-                          progress=True)[0]
-    out = out.cpu() * s + m
-    vi = model.sources.index("vocals")
-    voz = out[vi]
-    fondo = x - voz  # residuo: todo lo que no es voz (musica, ambiente)
+    model = out = None
+    torch.load = _load  # solo mientras se carga y corre Demucs: el finally lo restaura pase lo que pase
+    try:
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+
+        model = get_model(nombre)
+        model.eval()
+        if sr != model.samplerate:
+            import julius
+            x = julius.resample_frac(x, sr, model.samplerate)
+            sr = model.samplerate
+        if x.shape[0] == 1:
+            x = x.repeat(2, 1)
+        x = x[:2]
+        ref = x.mean(0)
+        m, s = ref.mean(), ref.std() + 1e-8
+        with torch.no_grad():
+            out = apply_model(model, ((x - m) / s)[None], device=dev, shifts=1, split=True, overlap=0.25,
+                              progress=True)[0]
+        out = out.cpu() * s + m
+        voz = out[model.sources.index("vocals")]
+        fondo = x - voz  # residuo: todo lo que no es voz (musica, ambiente)
+    finally:
+        torch.load = _orig_load
+        del model, out
+        if dev == "cuda":
+            torch.cuda.empty_cache()
     sf.write(str(voz_out), voz.mean(0).numpy(), sr, format="FLAC", subtype="PCM_16")
     sf.write(str(fondo_out), fondo.numpy().T, sr, format="FLAC", subtype="PCM_16")
-    del model, out
-    if dev == "cuda":
-        torch.cuda.empty_cache()
-    torch.load = _orig_load
+
 
 
 # ---------------------------------------------------------------- transcripcion
@@ -426,10 +428,38 @@ def canto_al_dia(d):
 VERSION = 3  # sube cuando mejora la transcripcion: los capitulos viejos se re-transcriben solos
 
 
+def _video_de_carpeta(d):
+    """Que video se proceso (o se esta procesando) en esa carpeta; None si no se sabe."""
+    for nombre in ("es.json", "origen.json"):
+        if (d / nombre).exists():
+            try:
+                return leer_json(d / nombre).get("video")
+            except Exception:
+                continue
+    return None
+
+
+def carpeta_de(proc, video):
+    """Carpeta de trabajo de un video. Si dos videos dan el mismo nombre corto, el segundo usa _NNNN (como
+    antes) y, si ese tambien esta tomado por otro video, _NNNN_2, _NNNN_3... Nunca reusa la carpeta de otro."""
+    base = slug_de(video.name)
+    extra = f"{base}_{zlib.crc32(video.name.encode('utf-8')) % 10000}"
+    candidatos = [base, extra] + [f"{extra}_{k}" for k in range(2, 100)]
+    for slug in candidatos:
+        d = proc / slug
+        if not d.exists():
+            return slug, d
+        dueno = _video_de_carpeta(d)
+        if dueno == video.name:
+            return slug, d
+        if dueno is None and slug == base:
+            return slug, d  # vacia, o vieja a medio hacer sin datos de quien es: se usa como antes
+    raise RuntimeError(f"Demasiados videos con el nombre parecido a {video.name}")
+
+
 def preparar(video, cfg):
     proc = carpeta_proceso(cfg)
-    slug = slug_de(video.name)
-    d = proc / slug
+    slug, d = carpeta_de(proc, video)
     if (d / "rehacer.json").exists() and (d / "es.json").exists():
         progreso(slug, 1, 30, "re-escuchando frases dudosas")
         rehacer_ventanas(d, cfg)
@@ -437,10 +467,6 @@ def preparar(video, cfg):
         return
     if (d / "es.json").exists() and not FORZAR:
         previo = leer_json(d / "es.json")
-        if previo.get("video") != video.name:
-            slug = slug + "_" + str(zlib.crc32(video.name.encode("utf-8")) % 10000)
-            d = proc / slug
-            previo = leer_json(d / "es.json") if (d / "es.json").exists() else {}
         if previo.get("video") == video.name and previo.get("version", 1) >= VERSION:
             if cfg.get("cantar") and not canto_al_dia(d):
                 try:
@@ -451,6 +477,7 @@ def preparar(video, cfg):
             progreso(slug, 1, 100, "ya estaba preparado")
             return
     d.mkdir(parents=True, exist_ok=True)
+    escribir_json(d / "origen.json", {"video": video.name})
     log(f"[{slug}] PREPARANDO: {video.name}")
     progreso(slug, 1, 2, "extrayendo el audio")
 

@@ -49,13 +49,42 @@ def bajar_pesos():
     print("[canto] pesos de la conversion listos", flush=True)
 
 
+def _sha256(ruta):
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(ruta, "rb") as f:
+        for trozo in iter(lambda: f.read(1 << 20), b""):
+            h.update(trozo)
+    return h.hexdigest()
+
+
 def _cargar_estado(ruta):
+    """Pesos del conversor. Primero en modo seguro (solo tensores). Si el archivo trae objetos de Python
+    (checkpoints viejos), se abre en modo completo UNA sola vez: se anota su huella sha256 al lado y
+    las veces siguientes solo se abre en modo completo si el archivo sigue siendo exactamente ese."""
     import torch
 
     try:
         return torch.load(ruta, map_location="cpu", weights_only=True)
-    except Exception:  # checkpoints viejos con objetos de python adentro (repo fijo y conocido)
-        return torch.load(ruta, map_location="cpu", weights_only=False)
+    except Exception:
+        pass
+    ruta = Path(ruta)
+    huella_arch = ruta.with_name(ruta.name + ".sha256")
+    actual = _sha256(ruta)
+    if huella_arch.exists():
+        esperado = huella_arch.read_text(encoding="utf-8").strip()
+        if esperado and esperado != actual:
+            raise RuntimeError(f"{ruta.name} cambio desde la primera descarga (sha256 distinto): "
+                               "borralo de la cache de Hugging Face para que se baje de nuevo")
+    else:
+        try:
+            huella_arch.write_text(actual, encoding="utf-8")
+        except OSError:
+            pass
+    print(f"[canto] {ruta.name}: checkpoint con objetos de Python, abierto en modo completo "
+          f"(sha256 {actual[:12]})", flush=True)
+    return torch.load(ruta, map_location="cpu", weights_only=False)
 
 
 class Conversor:
